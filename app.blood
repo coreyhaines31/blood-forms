@@ -1,0 +1,87 @@
+/// The HTTP routes of the form endpoint, as an `http.App` layer over a file system and a clock.
+namespace blood_forms
+
+pub layer Forms(settings: Settings): http.App needs { std.sys.Fs, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/submit", ROUTE_SUBMIT)?
+        b.add(.Get, "/submissions", ROUTE_LIST)?
+        b.add(.Get, "/", ROUTE_HEALTH)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let res: http.Response = if http.unmatched_response(req) is .Some(answer) {
+            answer
+        } else {
+            match req.route_id {
+                ROUTE_SUBMIT => submit(settings, req),
+                ROUTE_LIST => list(settings, req),
+                _ => http.Response.text(200, "blood-forms ok\n"),
+            }
+        }
+        res.with_header("X-Content-Type-Options", "nosniff")
+    }
+}
+
+priv fn submit(settings: Settings, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let body: [u8] = req.body_bytes()
+    if body.len() > settings.max_body {
+        return error(413, "body is larger than ${settings.max_body} bytes")
+    }
+    let content_type: str = req.header("content-type") ?? ""
+    let (kind, fields) = try {
+        parse_fields(content_type, body)?
+    } catch {
+        r => return error(r.status, r.message),
+    }
+    let at: std.time.Timestamp = std.sys.Clock.wall()
+    let line: str = record_line(at, kind, fields)
+    line.push("\n")
+    let stored: bool = try {
+        append(settings.data_path, line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !stored {
+        return error(500, "could not store the submission")
+    }
+    if kind == .Form && !settings.redirect_url.is_empty() {
+        return http.Response.empty(303).with_header("Location", settings.redirect_url)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"received_at\":")
+    std.json.push_str(mut out, std.time.format_rfc3339(at))
+    out.push_str("}")
+    http.Response.text(201, out.to_str() ?? "{\"ok\":true}").with_content_type("application/json")
+}
+
+priv fn list(settings: Settings, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    if settings.token.is_empty() {
+        return error(403, "listing is off; set FORMS_TOKEN to turn it on")
+    }
+    let given: str = req.bearer() ?? ""
+    if !token_matches(settings.token, given) {
+        return error(401, "missing or wrong bearer token").with_header("WWW-Authenticate", "Bearer")
+    }
+    let text: str = try {
+        let exists: bool = std.sys.Fs.exists(settings.data_path)?
+        if exists { std.sys.Fs.read_text(settings.data_path)? } else { "" }
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return error(500, "could not read submissions"),
+    }
+    http.Response.text(200, list_json(text)).with_content_type("application/json")
+}
+
+priv fn append(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(line))?
+}
+
+priv fn error(status: u16, message: str) -> http.Response {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":false,\"error\":")
+    std.json.push_str(mut out, message)
+    out.push_str("}")
+    http.Response.text(status, out.to_str() ?? "{\"ok\":false}").with_content_type("application/json")
+}

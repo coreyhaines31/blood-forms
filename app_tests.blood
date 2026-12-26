@@ -1,0 +1,124 @@
+namespace blood_forms
+
+priv fn test_settings() -> Settings {
+    Settings { token: "owner-token", data_path: "subs.jsonl", max_body: 256 }
+}
+
+priv fn post_form(body: str) -> http.TestReq {
+    http.TestReq.post("/submit")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body_text(body)
+}
+
+priv fn list_with(token: str) -> http.TestRes needs { http.App } {
+    http.call_req(http.TestReq.get("/submissions").bearer(token))
+}
+
+test "a form post is accepted with 201 and its timestamp" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Forms(test_settings()) } {
+        let res = http.call_req(post_form("email=ada%40example.com&name=Ada+L"))
+        assert res.status == 201
+        assert res.content_type() == .Some("application/json")
+        assert res.body_text()? == "{\"ok\":true,\"received_at\":\"1970-01-01T00:00:00Z\"}"
+    }
+}
+
+test "form and JSON submissions are stored one per line with a timestamp" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Forms(test_settings()) } {
+        assert http.call_req(post_form("email=ada%40example.com&name=Ada+L")).status == 201
+        let json = http.TestReq.post("/submit").body_json("{ \"email\": \"bob@example.com\", \"n\": 3 }")
+        assert http.call_req(json).status == 201
+        let stored = std.sys.Fs.read_text("subs.jsonl")?
+        assert stored == """
+            {"received_at":"1970-01-01T00:00:00Z","kind":"form","fields":{"email":"ada@example.com","name":"Ada L"}}
+            {"received_at":"1970-01-01T00:00:00Z","kind":"json","fields":{"email":"bob@example.com","n":3}}
+
+            """
+    }
+}
+
+test "the owner lists stored submissions as a JSON array" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Forms(test_settings()) } {
+        assert list_with("owner-token").body_text()? == "[]"
+        assert http.call_req(post_form("a=1")).status == 201
+        assert http.call_req(post_form("b=2")).status == 201
+        let res = list_with("owner-token")
+        assert res.status == 200
+        assert res.content_type() == .Some("application/json")
+        assert res.body_text()? == """
+            [{"received_at":"1970-01-01T00:00:00Z","kind":"form","fields":{"a":"1"}},{"received_at":"1970-01-01T00:00:00Z","kind":"form","fields":{"b":"2"}}]
+            """.trim()
+    }
+}
+
+test "listing refuses a missing or wrong token and is off without one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Forms(test_settings()) } {
+        assert http.call_req(http.TestReq.get("/submissions")).status == 401
+        let wrong = list_with("owner-tokem")
+        assert wrong.status == 401
+        assert wrong.header("WWW-Authenticate") == .Some("Bearer")
+        assert list_with("owner-token-and-more").status == 401
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Forms(Settings { data_path: "subs.jsonl" }) } {
+        assert http.call_req(http.TestReq.get("/submissions")).status == 403
+        assert list_with("anything").status == 403
+    }
+}
+
+test "bad requests are rejected and nothing is stored" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Forms(test_settings()) } {
+        let not_json = http.TestReq.post("/submit").body_json("{\"email\": ")
+        assert http.call_req(not_json).status == 400
+        let not_object = http.TestReq.post("/submit").body_json("[\"a\"]")
+        assert http.call_req(not_object).status == 400
+        assert http.call_req(post_form("")).status == 400
+        let wrong_type = http.TestReq.post("/submit").header("Content-Type", "text/html").body_text("<b>x</b>")
+        assert http.call_req(wrong_type).status == 415
+        assert http.call_req(http.TestReq.get("/submit")).status == 405
+        assert !std.sys.Fs.exists("subs.jsonl")?
+    }
+}
+
+test "an oversized body is rejected with 413 and not stored" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Forms(test_settings()) } {
+        let at_limit: str = "a="
+        for _ in 0..254 { at_limit.push("x") }
+        assert http.call_req(post_form(at_limit)).status == 201
+        let over: str = at_limit.clone()
+        over.push("x")
+        let res = http.call_req(post_form(over))
+        assert res.status == 413
+        assert list_with("owner-token").body_text()?.split("received_at").len() == 2
+    }
+}
+
+test "the server refuses a body over its limit before the app sees it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Forms(test_settings()) } {
+        let big: str = "a="
+        for _ in 0..300 { big.push("x") }
+        let res = http.call_req(post_form(big), http.Config { max_body: 256 })
+        assert res.status == 413
+        assert !std.sys.Fs.exists("subs.jsonl")?
+    }
+}
+
+test "a form post redirects to the thank-you URL and a JSON post does not" {
+    let settings = Settings { redirect_url: "https://example.com/thanks", data_path: "subs.jsonl" }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Forms(settings) } {
+        let res = http.call_req(post_form("email=ada%40example.com"))
+        assert res.status == 303
+        assert res.header("Location") == .Some("https://example.com/thanks")
+        assert http.call_req(http.TestReq.post("/submit").body_json("{\"a\":1}")).status == 201
+    }
+}
+
+test "submitted markup is stored as an escaped JSON string, never as markup" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Forms(test_settings()) } {
+        let res = http.call_req(post_form("msg=%3Cscript%3Ealert(%22x%22)%3C%2Fscript%3E"))
+        assert res.status == 201
+        assert res.header("X-Content-Type-Options") == .Some("nosniff")
+        let listed = list_with("owner-token")
+        assert listed.content_type() == .Some("application/json")
+        assert listed.body_text()?.contains("\"msg\":\"<script>alert(\\\"x\\\")</script>\"")
+    }
+}
