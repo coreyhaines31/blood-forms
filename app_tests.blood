@@ -112,6 +112,31 @@ test "a form post redirects to the thank-you URL and a JSON post does not" {
     }
 }
 
+test "a filled honeypot gets the normal success answer but nothing is stored" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Forms(test_settings()) } {
+        let res = http.call_req(post_form("email=bot%40spam.co&_honeypot=http%3A%2F%2Fspam"))
+        assert res.status == 201
+        assert res.body_text()? == "{\"ok\":true,\"received_at\":\"1970-01-01T00:00:00Z\"}"
+        let json = http.TestReq.post("/submit").body_json("{\"email\":\"bot@spam.co\",\"_honeypot\":\"x\"}")
+        assert http.call_req(json).status == 201
+        assert !std.sys.Fs.exists("subs.jsonl")?
+        assert http.call_req(post_form("email=ada%40example.com&_honeypot=")).status == 201
+        assert list_with("owner-token").body_text()? == """
+            [{"received_at":"1970-01-01T00:00:00Z","kind":"form","fields":{"email":"ada@example.com"}}]
+            """.trim()
+    }
+}
+
+test "a trapped form post still redirects to the thank-you URL" {
+    let settings = Settings { redirect_url: "/thanks", data_path: "subs.jsonl" }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Forms(settings) } {
+        let res = http.call_req(post_form("email=bot%40spam.co&_honeypot=1"))
+        assert res.status == 303
+        assert res.header("Location") == .Some("/thanks")
+        assert !std.sys.Fs.exists("subs.jsonl")?
+    }
+}
+
 test "submitted markup is stored as an escaped JSON string, never as markup" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, Forms(test_settings()) } {
         let res = http.call_req(post_form("msg=%3Cscript%3Ealert(%22x%22)%3C%2Fscript%3E"))

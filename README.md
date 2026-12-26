@@ -10,7 +10,7 @@ It's written in [Blood](https://github.com/anomalyco/blood), Anomaly's systems l
 ## What it does
 
 - `POST /submit` accepts `application/x-www-form-urlencoded` (a plain HTML form) or `application/json` (a JSON object).
-- Each submission is appended as one line of JSON to a local file, with the time it arrived.
+- Each submission is appended as one line of JSON to a local file, with the time it arrived. A submission that fills the hidden `_honeypot` field gets the normal answer but is not stored (see [Spam trap](#spam-trap)).
 - It answers `201` with `{"ok":true,"received_at":"..."}`. If you set a thank-you URL, browser form posts get a `303` redirect to it instead. JSON posts always get JSON.
 - `GET /submissions` returns every stored submission as a JSON array, but only with `Authorization: Bearer <FORMS_TOKEN>`.
 - `GET /` answers `blood-forms ok` for health checks.
@@ -94,6 +94,17 @@ curl -H "Authorization: Bearer $FORMS_TOKEN" http://127.0.0.1:8080/submissions
 ```
 
 Form fields are always strings. A repeated form field appears as a repeated key, in the order it was sent. JSON values keep their types.
+
+### Spam trap
+
+Add a hidden field named `_honeypot` to your form. People don't see it, so they leave it empty, but many bots fill in every field:
+
+```html
+<input name="_honeypot" type="text" tabindex="-1" autocomplete="off"
+       style="position:absolute;left:-9999px" aria-hidden="true">
+```
+
+If `_honeypot` has a value (anything other than blanks, or `null` in JSON), blood-forms answers with the usual success (`201`, or the `303` redirect) but stores nothing, so a bot can't tell it was caught. The `_honeypot` field itself is never stored, even when empty. Only a top-level field counts.
 
 ## Code
 

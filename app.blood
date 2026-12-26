@@ -28,24 +28,27 @@ priv fn submit(settings: Settings, req: http.Request) -> http.Response needs { s
         return error(413, "body is larger than ${settings.max_body} bytes")
     }
     let content_type: str = req.header("content-type") ?? ""
-    let (kind, fields) = try {
+    let sub: Submission = try {
         parse_fields(content_type, body)?
     } catch {
         r => return error(r.status, r.message),
     }
     let at: std.time.Timestamp = std.sys.Clock.wall()
-    let line: str = record_line(at, kind, fields)
-    line.push("\n")
-    let stored: bool = try {
-        append(settings.data_path, line)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
+    // A filled-in honeypot gets the same answer as a real submission, so a bot can't tell it was caught.
+    if !sub.trapped {
+        let line: str = record_line(at, sub.kind, sub.fields)
+        line.push("\n")
+        let stored: bool = try {
+            append(settings.data_path, line)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !stored {
+            return error(500, "could not store the submission")
+        }
     }
-    if !stored {
-        return error(500, "could not store the submission")
-    }
-    if kind == .Form && !settings.redirect_url.is_empty() {
+    if sub.kind == .Form && !settings.redirect_url.is_empty() {
         return http.Response.empty(303).with_header("Location", settings.redirect_url)
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()

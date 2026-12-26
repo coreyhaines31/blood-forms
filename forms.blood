@@ -26,6 +26,19 @@ pub enum Kind {
     Json,
 }
 
+/// The hidden spam-trap field. People never see it, so a submission that fills it in came from a
+/// bot: it is answered as usual but not stored. It is never stored, even when empty.
+pub const HONEYPOT_FIELD: str = "_honeypot"
+
+/// A parsed submission: what it was sent as, its `fields` object as compact JSON text, and whether
+/// it filled in [[HONEYPOT_FIELD]].
+@derive(Eq, Show)
+pub struct Submission {
+    pub kind: Kind,
+    pub fields: str,
+    pub trapped: bool = false,
+}
+
 /// Why a submission was refused, with the status it answers.
 @derive(Eq, Show)
 pub struct Refused {
@@ -33,10 +46,11 @@ pub struct Refused {
     pub message: str,
 }
 
-/// The `fields` object of a submission as compact JSON text, built from `body` sent with
-/// `content_type`. Form fields become strings; a JSON body must be an object and is re-encoded
-/// from its parsed tree, so its text is never passed through as sent.
-pub fn parse_fields(content_type: str, body: [u8]) -> (Kind, str) fails { Refused } {
+/// The submission in `body` sent with `content_type`. Form fields become strings; a JSON body must
+/// be an object and is re-encoded from its parsed tree, so its text is never passed through as
+/// sent. [[HONEYPOT_FIELD]] is left out of `fields`; a value in it other than blanks or `null`
+/// sets `trapped`.
+pub fn parse_fields(content_type: str, body: [u8]) -> Submission fails { Refused } {
     let kind: Kind = match media_type(content_type) {
         "application/x-www-form-urlencoded" => .Form,
         "application/json" => .Json,
@@ -44,8 +58,8 @@ pub fn parse_fields(content_type: str, body: [u8]) -> (Kind, str) fails { Refuse
     }
     let text: str = std.text.from_utf8_slice(body) ?? fail Refused { status: 400, message: "body is not UTF-8" }
     match kind {
-        .Form => (kind, form_fields_json(text)?),
-        .Json => (kind, json_fields_json(text)?),
+        .Form => form_submission(text)?,
+        .Json => json_submission(text)?,
     }
 }
 
@@ -88,26 +102,52 @@ priv fn media_type(content_type: str) -> str {
     std.text.ascii_lower_str(content_type[0..end].trim())
 }
 
-priv fn form_fields_json(text: str) -> str fails { Refused } {
+priv fn form_submission(text: str) -> Submission fails { Refused } {
     let pairs: Vec<(str, str)> = http.Form.parse(text)
-    if pairs.is_empty() { fail Refused { status: 400, message: "submission has no fields" } }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 16)
     out.push_str("{")
-    for i in 0..pairs.len() {
-        if i > 0 { out.push_str(",") }
-        let (key, value) = pairs[i].clone()
+    let count: u64 = 0
+    let trapped: bool = false
+    for (key, value) in pairs {
+        if key == HONEYPOT_FIELD {
+            if !value.trim().is_empty() { trapped = true }
+            continue
+        }
+        if count > 0 { out.push_str(",") }
         std.json.push_str(mut out, key)
         out.push_str(":")
         std.json.push_str(mut out, value)
+        count += 1
     }
     out.push_str("}")
-    out.to_str() ?? fail Refused { status: 400, message: "submission is not UTF-8" }
+    if count == 0 && !trapped { fail Refused { status: 400, message: "submission has no fields" } }
+    let fields: str = out.to_str() ?? fail Refused { status: 400, message: "submission is not UTF-8" }
+    Submission { kind: .Form, fields, trapped }
 }
 
-priv fn json_fields_json(text: str) -> str fails { Refused } {
+priv fn json_submission(text: str) -> Submission fails { Refused } {
     let doc: std.json.Doc = std.json.Doc.parse(text) ?? fail Refused { status: 400, message: "body is not valid JSON" }
     let root: std.json.DocNode = doc.root()
     if !root.is_object() { fail Refused { status: 400, message: "JSON body must be an object" } }
-    if root.len() == 0 { fail Refused { status: 400, message: "submission has no fields" } }
-    root.encode()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 16)
+    out.push_str("{")
+    let count: u64 = 0
+    let trapped: bool = false
+    let it: std.json.DocFields = root.fields()
+    while it.next(root) is .Some(field) {
+        if field.key_eq(HONEYPOT_FIELD) {
+            let blank: bool = if field.value.as_str() is .Some(s) { s.trim().is_empty() } else { field.value.is_null() }
+            if !blank { trapped = true }
+            continue
+        }
+        if count > 0 { out.push_str(",") }
+        std.json.push_str(mut out, field.key_str())
+        out.push_str(":")
+        field.value.encode_into(mut out)
+        count += 1
+    }
+    out.push_str("}")
+    if count == 0 && !trapped { fail Refused { status: 400, message: "submission has no fields" } }
+    let fields: str = out.to_str() ?? fail Refused { status: 400, message: "submission is not UTF-8" }
+    Submission { kind: .Json, fields, trapped }
 }

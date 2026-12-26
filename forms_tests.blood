@@ -1,12 +1,37 @@
 namespace blood_forms
 
 test "content type parameters and case do not change how a body is read" {
-    let (kind, fields) = parse_fields("Application/JSON; charset=utf-8", std.bytes.of_str("{\"a\": [1, {\"b\": null}]}"))?
-    assert kind == .Json
-    assert fields == "{\"a\":[1,{\"b\":null}]}"
-    let (form, pairs) = parse_fields("application/x-www-form-urlencoded;charset=UTF-8", std.bytes.of_str("q=a%26b&q=c&empty"))?
-    assert form == .Form
-    assert pairs == "{\"q\":\"a&b\",\"q\":\"c\",\"empty\":\"\"}"
+    let json = parse_fields("Application/JSON; charset=utf-8", std.bytes.of_str("{\"a\": [1, {\"b\": null}]}"))?
+    assert json == Submission { kind: .Json, fields: "{\"a\":[1,{\"b\":null}]}" }
+    let form = parse_fields("application/x-www-form-urlencoded;charset=UTF-8", std.bytes.of_str("q=a%26b&q=c&empty"))?
+    assert form == Submission { kind: .Form, fields: "{\"q\":\"a&b\",\"q\":\"c\",\"empty\":\"\"}" }
+}
+
+test "a filled honeypot traps the submission and is never kept in its fields" {
+    let form = "application/x-www-form-urlencoded"
+    let bot = parse_fields(form, std.bytes.of_str("email=x%40y.co&_honeypot=http%3A%2F%2Fspam"))?
+    assert bot == Submission { kind: .Form, fields: "{\"email\":\"x@y.co\"}", trapped: true }
+    let person = parse_fields(form, std.bytes.of_str("_honeypot=&email=x%40y.co&_honeypot=+"))?
+    assert person == Submission { kind: .Form, fields: "{\"email\":\"x@y.co\"}" }
+    let only_trap = parse_fields(form, std.bytes.of_str("_honeypot=1"))?
+    assert only_trap == Submission { kind: .Form, fields: "{}", trapped: true }
+    let empty_trap = try parse_fields(form, std.bytes.of_str("_honeypot="))
+    assert empty_trap.err() == .Some(Refused { status: 400, message: "submission has no fields" })
+    assert parse_fields(form, std.bytes.of_str("honeypot=1&_Honeypot=1"))?.trapped == false
+}
+
+test "a JSON honeypot traps any value but null or a blank string" {
+    let json = "application/json"
+    for body in ["{\"_honeypot\": \"x\", \"a\": 1}", "{\"a\": 1, \"_honeypot\": 0}", "{\"a\": 1, \"_honeypot\": false}", "{\"a\": 1, \"_honeypot\": [] }"] {
+        let sub = parse_fields(json, std.bytes.of_str(body))?
+        assert sub == Submission { kind: .Json, fields: "{\"a\":1}", trapped: true }
+    }
+    for body in ["{\"_honeypot\": \" \", \"a\": 1}", "{\"a\": 1, \"_honeypot\": null}"] {
+        let sub = parse_fields(json, std.bytes.of_str(body))?
+        assert sub == Submission { kind: .Json, fields: "{\"a\":1}" }
+    }
+    let nested = parse_fields(json, std.bytes.of_str("{\"a\": {\"_honeypot\": \"x\"}}"))?
+    assert nested == Submission { kind: .Json, fields: "{\"a\":{\"_honeypot\":\"x\"}}" }
 }
 
 test "a body that is not UTF-8 is refused with 400" {
