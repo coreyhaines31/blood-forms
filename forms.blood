@@ -1,0 +1,232 @@
+/// A tiny form endpoint: `POST /submit` stores a form or JSON submission as one line of JSON,
+/// and `GET /submissions` lists them for the owner. Submitted content is only ever parsed as
+/// data and re-encoded as JSON text; it is never run, rendered as HTML, or used as a path.
+namespace blood_forms
+
+pub const ROUTE_SUBMIT: u32 = 0
+pub const ROUTE_LIST: u32 = 1
+pub const ROUTE_HEALTH: u32 = 2
+pub const ROUTE_EXPORT_JSON: u32 = 3
+pub const ROUTE_EXPORT_CSV: u32 = 4
+
+/// How the endpoint behaves. `main` fills it from `FORMS_*` environment variables.
+pub struct Settings {
+    /// The bearer token that unlocks `GET /submissions`. Empty turns listing off.
+    pub token: str = "",
+    /// Where a browser form post is sent after it is stored (`303 See Other`). Empty answers JSON.
+    pub redirect_url: str = "",
+    /// The JSON Lines file that holds submissions, one per line.
+    pub data_path: str = "submissions.jsonl",
+    /// The largest request body accepted, in bytes; a larger one gets `413`.
+    pub max_body: u64 = 65536,
+    /// The PostShiba API key that sends the email notice. Empty, or no `notify_to`, turns it off.
+    pub postshiba_key: str = "",
+    /// Who gets the email notice: one address, or several separated by commas.
+    pub notify_to: str = "",
+    /// The notice's sender, on a domain verified in PostShiba. Empty lets PostShiba pick `hello@`.
+    pub notify_from: str = "",
+}
+
+/// What a submission's body was sent as.
+@derive(Eq, Show, Copy)
+pub enum Kind {
+    Form,
+    Json,
+}
+
+/// The hidden spam-trap field. People never see it, so a submission that fills it in came from a
+/// bot: it is answered as usual but not stored. It is never stored, even when empty.
+pub const HONEYPOT_FIELD: str = "_honeypot"
+
+/// A parsed submission: what it was sent as, its `fields` object as compact JSON text, and whether
+/// it filled in [[HONEYPOT_FIELD]].
+@derive(Eq, Show)
+pub struct Submission {
+    pub kind: Kind,
+    pub fields: str,
+    pub trapped: bool = false,
+}
+
+/// Why a submission was refused, with the status it answers.
+@derive(Eq, Show)
+pub struct Refused {
+    pub status: u16,
+    pub message: str,
+}
+
+/// The submission in `body` sent with `content_type`. Form fields become strings; a JSON body must
+/// be an object and is re-encoded from its parsed tree, so its text is never passed through as
+/// sent. [[HONEYPOT_FIELD]] is left out of `fields`; a value in it other than blanks or `null`
+/// sets `trapped`.
+pub fn parse_fields(content_type: str, body: [u8]) -> Submission fails { Refused } {
+    let kind: Kind = match media_type(content_type) {
+        "application/x-www-form-urlencoded" => .Form,
+        "application/json" => .Json,
+        _ => fail Refused { status: 415, message: "send application/x-www-form-urlencoded or application/json" },
+    }
+    let text: str = std.text.from_utf8_slice(body) ?? fail Refused { status: 400, message: "body is not UTF-8" }
+    match kind {
+        .Form => form_submission(text)?,
+        .Json => json_submission(text)?,
+    }
+}
+
+/// One stored line: `{"received_at":"...","kind":"form","fields":{...}}`, without the newline.
+pub fn record_line(at: std.time.Timestamp, kind: Kind, fields_json: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(fields_json.len() + 64)
+    out.push_str("{\"received_at\":")
+    std.json.push_str(mut out, std.time.format_rfc3339(at))
+    out.push_str(",\"kind\":")
+    std.json.push_str(mut out, if kind == .Form { "form" } else { "json" })
+    out.push_str(",\"fields\":")
+    out.push_str(fields_json)
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+/// The stored lines of `text` as one JSON array, skipping blank lines.
+pub fn list_json(text: str) -> str {
+    let out: str = "["
+    let first: bool = true
+    for line in text.lines() {
+        let row: str = line.trim()
+        if row.is_empty() { continue }
+        if !first { out.push(",") }
+        out.push(row)
+        first = false
+    }
+    out.push("]")
+    out
+}
+
+/// The stored lines of `text` as CSV (RFC 4180, CRLF line ends, every cell quoted). The columns are
+/// `received_at`, `kind`, then each field name in the order it first appears. A string value is
+/// written as is and any other value as its JSON text; a repeated form field's values share one
+/// cell, one per line. A field name or string value that starts with `=`, `+`, `-`, `@`, tab or
+/// carriage return gets a leading `'`, so a spreadsheet shows it instead of running it as a formula. Blank lines
+/// and lines that are not a stored submission are skipped.
+pub fn list_csv(text: str) -> str {
+    let columns: Vec<str> = []
+    let rows: Vec<Vec<str>> = []
+    for line in text.lines() {
+        let doc: std.json.Doc = std.json.Doc.parse(line.trim()) ?? continue
+        let root: std.json.DocNode = doc.root()
+        let .Some(at) = root.get("received_at") else { continue }
+        let .Some(kind) = root.get("kind") else { continue }
+        let .Some(fields) = root.get("fields") else { continue }
+        if !fields.is_object() { continue }
+        let row: Vec<str> = [at.as_str() ?? "", kind.as_str() ?? ""]
+        let it: std.json.DocFields = fields.fields()
+        while it.next(fields) is .Some(field) {
+            let key: str = csv_text(field.key_str())
+            let col: u64 = loop (i: u64 = 0) {
+                if i == columns.len() {
+                    columns.push(key.clone())
+                    break i
+                }
+                if columns[i] == key { break i }
+                continue(i + 1)
+            }
+            if row.len() < col + 3 {
+                row.reserve(col + 3 - row.len())
+                while row.len() < col + 3 { row.push("") }
+            }
+            let value: str = if field.value.as_str() is .Some(s) { csv_text(s) } else { field.value.encode() }
+            if !row[col + 2].is_empty() { row[col + 2].push("\n") }
+            row[col + 2].push(value)
+        }
+        rows.push(row)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("\"received_at\",\"kind\"")
+    for name in columns {
+        out.push_str(",")
+        push_csv_cell(mut out, name)
+    }
+    out.push_str("\r\n")
+    for row in rows {
+        for i in 0..columns.len() + 2 {
+            if i > 0 { out.push_str(",") }
+            push_csv_cell(mut out, row.get_cloned(i) ?? "")
+        }
+        out.push_str("\r\n")
+    }
+    out.to_str() ?? ""
+}
+
+/// Whether `given` is the configured token, compared in constant time. An empty token never matches.
+pub fn token_matches(expected: str, given: str) -> bool {
+    !expected.is_empty() && std.crypto.ct_eq(std.bytes.of_str(expected), std.bytes.of_str(given))
+}
+
+/// The media type of a `Content-Type` value: lowercase, without parameters such as `charset`.
+priv fn media_type(content_type: str) -> str {
+    let end: u64 = content_type.find(";") ?? content_type.len()
+    std.text.ascii_lower_str(content_type[0..end].trim())
+}
+
+priv fn push_csv_cell(mut out: std.bytes.Bytes, cell: str) {
+    out.push_str("\"")
+    out.push_str(cell.replace("\"", "\"\""))
+    out.push_str("\"")
+}
+
+/// Submitted `text` with a leading `'` when a spreadsheet would read it as a formula.
+priv fn csv_text(text: str) -> str {
+    let first: u8 = if text.is_empty() { 0 } else { text.byte(0) }
+    if first == '=' || first == '+' || first == '-' || first == '@' || first == '\t' || first == '\r' {
+        "'$text"
+    } else {
+        text.clone()
+    }
+}
+
+priv fn form_submission(text: str) -> Submission fails { Refused } {
+    let pairs: Vec<(str, str)> = http.Form.parse(text)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 16)
+    out.push_str("{")
+    let count: u64 = 0
+    let trapped: bool = false
+    for (key, value) in pairs {
+        if key == HONEYPOT_FIELD {
+            if !value.trim().is_empty() { trapped = true }
+            continue
+        }
+        if count > 0 { out.push_str(",") }
+        std.json.push_str(mut out, key)
+        out.push_str(":")
+        std.json.push_str(mut out, value)
+        count += 1
+    }
+    out.push_str("}")
+    if count == 0 && !trapped { fail Refused { status: 400, message: "submission has no fields" } }
+    let fields: str = out.to_str() ?? fail Refused { status: 400, message: "submission is not UTF-8" }
+    Submission { kind: .Form, fields, trapped }
+}
+
+priv fn json_submission(text: str) -> Submission fails { Refused } {
+    let doc: std.json.Doc = std.json.Doc.parse(text) ?? fail Refused { status: 400, message: "body is not valid JSON" }
+    let root: std.json.DocNode = doc.root()
+    if !root.is_object() { fail Refused { status: 400, message: "JSON body must be an object" } }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 16)
+    out.push_str("{")
+    let count: u64 = 0
+    let trapped: bool = false
+    let it: std.json.DocFields = root.fields()
+    while it.next(root) is .Some(field) {
+        if field.key_eq(HONEYPOT_FIELD) {
+            let blank: bool = if field.value.as_str() is .Some(s) { s.trim().is_empty() } else { field.value.is_null() }
+            if !blank { trapped = true }
+            continue
+        }
+        if count > 0 { out.push_str(",") }
+        std.json.push_str(mut out, field.key_str())
+        out.push_str(":")
+        field.value.encode_into(mut out)
+        count += 1
+    }
+    out.push_str("}")
+    if count == 0 && !trapped { fail Refused { status: 400, message: "submission has no fields" } }
+    let fields: str = out.to_str() ?? fail Refused { status: 400, message: "submission is not UTF-8" }
+    Submission { kind: .Json, fields, trapped }
+}

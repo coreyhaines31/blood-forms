@@ -1,0 +1,60 @@
+/// The optional email notice for each stored submission, sent through PostShiba's REST API. It is
+/// off unless both a PostShiba API key and a recipient are set.
+namespace blood_forms
+
+/// PostShiba's endpoint that composes and queues one email.
+pub const POSTSHIBA_EMAILS_URL: str = "https://app.postshiba.com/api/v1/emails"
+
+/// Whether `settings` turn the email notice on.
+pub fn notice_on(settings: Settings) -> bool {
+    !settings.postshiba_key.is_empty() && !settings.notify_to.is_empty()
+}
+
+/// The JSON body for PostShiba's `POST /api/v1/emails`: a plain-text email that lists each field
+/// of the submission received `at`, one `name: value` per line.
+pub fn notice_json(settings: Settings, at: std.time.Timestamp, kind: Kind, fields_json: str) -> str {
+    let text: str = "A new ${if kind == .Form { "form" } else { "JSON" }} submission arrived at ${std.time.format_rfc3339(at)}.\n\n"
+    if (try std.json.Doc.parse(fields_json)) is .Ok(doc) {
+        let root: std.json.DocNode = doc.root()
+        let it: std.json.DocFields = root.fields()
+        while it.next(root) is .Some(field) {
+            text.push(field.key_str())
+            text.push(": ")
+            text.push(field.value.as_str() ?? field.value.encode())
+            text.push("\n")
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 128)
+    out.push_str("{\"to\":")
+    std.json.push_str(mut out, settings.notify_to)
+    if !settings.notify_from.is_empty() {
+        out.push_str(",\"from\":")
+        std.json.push_str(mut out, settings.notify_from)
+    }
+    out.push_str(",\"subject\":\"New form submission\",\"text\":")
+    std.json.push_str(mut out, text)
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+/// Sends the email notice for a stored submission when `settings` turn it on. The submission is
+/// already stored, so a failed send changes nothing for the sender: it is logged to stderr, without
+/// the key or the submission, and not retried.
+pub fn send_notice(settings: Settings, at: std.time.Timestamp, kind: Kind, fields_json: str) needs { http.Client, std.sys.Stdio } {
+    if !notice_on(settings) { return }
+    let timeout: http.ClientTimeout = http.ClientTimeout { connect_ms: 5_000, headers_ms: 5_000, total_ms: 10_000, idle_ms: 5_000 }
+    let req: http.ClientRequest = try {
+        http.ClientRequest.post(POSTSHIBA_EMAILS_URL).with_bearer(settings.postshiba_key)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("blood-forms: email notice not sent: FORMS_POSTSHIBA_KEY is not a valid header value")
+            return
+        },
+    }
+    let body: str = notice_json(settings, at, kind, fields_json)
+    let failure: str = match try http.Client.execute(req.with_json_body(body).with_timeout(timeout)) {
+        .Ok(res) => if res.is_ok() { return } else { "PostShiba answered ${res.status}" },
+        .Err(e) => e.describe(),
+    }
+    std.sys.Stdio.eprintln("blood-forms: email notice not sent: $failure")
+}

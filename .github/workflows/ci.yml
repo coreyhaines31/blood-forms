@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Blood toolchain pinned in package.blood
+        run: |
+          set -eu
+          version=$(sed -n 's/^ *toolchain: *"\([0-9.]*\)".*/\1/p' package.blood)
+          test -n "$version"
+          echo "Installing Blood $version"
+          curl -fsSL -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$version"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Show versions
+        run: |
+          blood --version
+          clang --version | head -n 1
+
+      - name: Fetch locked dependencies
+        run: blood pkg fetch
+
+      - name: Test
+        run: blood test
+
+      - name: Check
+        run: blood check
+
+      - name: Lint
+        run: blood lint
+
+      - name: Build
+        run: |
+          blood build -o ./blood-forms
+          ls -l ./blood-forms
