@@ -1,0 +1,6 @@
+.blood/
+*.o
+*.obj
+/blood-forms
+/blood_forms
+submissions.jsonl
