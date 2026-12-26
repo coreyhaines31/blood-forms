@@ -19,6 +19,12 @@ pub struct Settings {
     pub data_path: str = "submissions.jsonl",
     /// The largest request body accepted, in bytes; a larger one gets `413`.
     pub max_body: u64 = 65536,
+    /// The PostShiba API key that sends the email notice. Empty, or no `notify_to`, turns it off.
+    pub postshiba_key: str = "",
+    /// Who gets the email notice: one address, or several separated by commas.
+    pub notify_to: str = "",
+    /// The notice's sender, on a domain verified in PostShiba. Empty lets PostShiba pick `hello@`.
+    pub notify_from: str = "",
 }
 
 /// What a submission's body was sent as.

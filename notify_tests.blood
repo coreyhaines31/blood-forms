@@ -1,0 +1,72 @@
+namespace blood_forms
+
+priv fn email_settings() -> Settings {
+    Settings { token: "owner-token", data_path: "subs.jsonl", postshiba_key: "ps-test-key", notify_to: "owner@example.com" }
+}
+
+priv fn postshiba_ok() -> http.ClientStubConfig {
+    http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Post, .Url { url: POSTSHIBA_EMAILS_URL }, 201, "{\"queued\":true}"))
+}
+
+test "the notice is a plain-text email listing each field" {
+    let at = std.time.parse_rfc3339("1970-01-01T00:00:00Z")?
+    let fields = "{\"email\":\"ada@example.com\",\"msg\":\"say \\\"hi\\\"\\nbye\",\"n\":3,\"tags\":[\"a\"]}"
+    let want = """
+        {"to":"owner@example.com","subject":"New form submission","text":"A new JSON submission arrived at 1970-01-01T00:00:00Z.\\n\\nemail: ada@example.com\\nmsg: say \\"hi\\"\\nbye\\nn: 3\\ntags: [\\"a\\"]\\n"}
+        """.trim()
+    assert notice_json(email_settings(), at, .Json, fields) == want
+    let from = Settings { notify_to: "a@x.co, b@x.co", notify_from: "forms@mail.example.com" }
+    assert notice_json(from, at, .Form, "{\"a\":\"1\"}") == """
+        {"to":"a@x.co, b@x.co","from":"forms@mail.example.com","subject":"New form submission","text":"A new form submission arrived at 1970-01-01T00:00:00Z.\\n\\na: 1\\n"}
+        """.trim()
+}
+
+test "a stored submission sends one notice to PostShiba with the API key" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, http.Client.Stub(postshiba_ok()), Forms(email_settings()) } {
+        assert http.call_req(post_form("email=ada%40example.com&_honeypot=")).status == 201
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        assert sent[0].method == .Post
+        assert sent[0].url == "https://app.postshiba.com/api/v1/emails"
+        assert sent[0].headers.get("Authorization") == .Some("Bearer ps-test-key")
+        let want = notice_json(email_settings(), std.time.parse_rfc3339("1970-01-01T00:00:00Z")?, .Form, "{\"email\":\"ada@example.com\"}")
+        assert sent[0].body == http.ClientBody.Json { data: want }
+        assert std.sys.Stdio.CaptureControl.stderr_text()? == ""
+    }
+}
+
+test "no notice is sent when email is off, for a trapped submission, or for a refused one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, http.Client.Stub(postshiba_ok()), Forms(test_settings()) } {
+        assert http.call_req(post_form("email=ada%40example.com")).status == 201
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+    let key_only = Settings { data_path: "subs.jsonl", postshiba_key: "ps-test-key" }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, http.Client.Stub(postshiba_ok()), Forms(key_only) } {
+        assert http.call_req(post_form("email=ada%40example.com")).status == 201
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, http.Client.Stub(postshiba_ok()), Forms(email_settings()) } {
+        assert http.call_req(post_form("email=bot%40spam.co&_honeypot=x")).status == 201
+        assert http.call_req(post_form("")).status == 400
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a failed notice does not change the answer or lose the submission" {
+    let failing = http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Post, .Any, 401, "{\"error\":\"unauthorized\"}"))
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, http.Client.Stub(failing), Forms(email_settings()) } {
+        let res = http.call_req(post_form("a=1"))
+        assert res.status == 201
+        assert res.body_text()? == "{\"ok\":true,\"received_at\":\"1970-01-01T00:00:00Z\"}"
+        assert http.ClientStubCtrl.request_count() == 1
+        assert std.sys.Stdio.CaptureControl.stderr_text()? == "blood-forms: email notice not sent: PostShiba answered 401\n"
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, http.Client.Stub(.empty()), Forms(email_settings()) } {
+        assert http.call_req(post_form("b=2")).status == 201
+        assert http.ClientStubCtrl.request_count() == 1
+        assert std.sys.Fs.read_text("subs.jsonl")?.contains("\"fields\":{\"b\":\"2\"}")
+        let logged = std.sys.Stdio.CaptureControl.stderr_text()?
+        assert logged.starts_with("blood-forms: email notice not sent: ")
+        assert !logged.contains("ps-test-key") && !logged.contains("b=2")
+    }
+}

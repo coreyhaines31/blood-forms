@@ -37,6 +37,16 @@ pub fn settings_from(var: |str| -> Option<str>) -> (Settings, Listen) fails { Ba
         if n == 0 { fail BadSetting { name: "FORMS_MAX_BODY", reason: "must be a positive number of bytes" } }
         settings.max_body = n
     }
+    if var("FORMS_POSTSHIBA_KEY") is .Some(v) { settings.postshiba_key = v.trim() }
+    if var("FORMS_NOTIFY_TO") is .Some(v) { settings.notify_to = v.trim() }
+    if var("FORMS_NOTIFY_FROM") is .Some(v) { settings.notify_from = v.trim() }
+    if settings.postshiba_key.is_empty() != settings.notify_to.is_empty() {
+        let missing: str = if settings.notify_to.is_empty() { "FORMS_NOTIFY_TO" } else { "FORMS_POSTSHIBA_KEY" }
+        fail BadSetting { name: missing, reason: "must be set too, to send the email notice" }
+    }
+    if !settings.notify_from.is_empty() && settings.notify_to.is_empty() {
+        fail BadSetting { name: "FORMS_NOTIFY_TO", reason: "must be set too, to send the email notice" }
+    }
     if var("FORMS_PORT") is .Some(v) {
         let n: u64 = std.num.parse_u64(v) ?? 0
         if n == 0 || n > 65535 { fail BadSetting { name: "FORMS_PORT", reason: "must be 1 to 65535" } }
@@ -66,9 +76,10 @@ pub fn main() -> u8 {
         let host: str = if listen.all_interfaces { "0.0.0.0" } else { "127.0.0.1" }
         let options: http.ServeOptions = http.ServeOptions { addr, config: http.Config { max_body: settings.max_body } }
         let listing: str = if settings.token.is_empty() { "off" } else { "on" }
-        std.sys.Stdio.eprintln("blood-forms: listening on http://$host:${listen.port} (data: ${settings.data_path}, listing: $listing)")
+        let email: str = if notice_on(settings) { "on" } else { "off" }
+        std.sys.Stdio.eprintln("blood-forms: listening on http://$host:${listen.port} (data: ${settings.data_path}, listing: $listing, email: $email)")
         try {
-            provide { Forms(settings) } {
+            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), Forms(settings) } {
                 let listener: std.os.Fd = http.listen_on(addr, listen.port)?
                 defer { std.sys.Net.close(move listener) ?? () }
                 let signals: std.sys.SignalWatcher = std.sys.Signals.open([.Int, .Term])?

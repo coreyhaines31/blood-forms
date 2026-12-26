@@ -1,7 +1,8 @@
-/// The HTTP routes of the form endpoint, as an `http.App` layer over a file system and a clock.
+/// The HTTP routes of the form endpoint, as an `http.App` layer over a file system, a clock, and
+/// an HTTP client for the optional email notice.
 namespace blood_forms
 
-pub layer Forms(settings: Settings): http.App needs { std.sys.Fs, std.sys.Clock } {
+pub layer Forms(settings: Settings): http.App needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Post, "/submit", ROUTE_SUBMIT)?
         b.add(.Get, "/submissions", ROUTE_LIST)?
@@ -26,7 +27,7 @@ pub layer Forms(settings: Settings): http.App needs { std.sys.Fs, std.sys.Clock 
     }
 }
 
-priv fn submit(settings: Settings, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn submit(settings: Settings, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Stdio } {
     let body: [u8] = req.body_bytes()
     if body.len() > settings.max_body {
         return error(413, "body is larger than ${settings.max_body} bytes")
@@ -51,6 +52,7 @@ priv fn submit(settings: Settings, req: http.Request) -> http.Response needs { s
         if !stored {
             return error(500, "could not store the submission")
         }
+        send_notice(settings, at, sub.kind, sub.fields)
     }
     if sub.kind == .Form && !settings.redirect_url.is_empty() {
         return http.Response.empty(303).with_header("Location", settings.redirect_url)

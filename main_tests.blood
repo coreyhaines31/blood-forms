@@ -13,6 +13,7 @@ test "settings default to loopback, port 8080, 64 KiB and no listing" {
     assert settings.max_body == 65536
     assert settings.data_path == "submissions.jsonl"
     assert listen == Listen { all_interfaces: false, port: 8080 }
+    assert !notice_on(settings)
 }
 
 test "settings are read from FORMS_ variables" {
@@ -32,7 +33,8 @@ test "unsafe or malformed settings are refused" {
     let bad: Vec<(str, str)> = [
         ("FORMS_REDIRECT_URL", "javascript:alert(1)"), ("FORMS_REDIRECT_URL", "https://a.co/\r\nSet-Cookie: x"),
         ("FORMS_PORT", "0"), ("FORMS_PORT", "65536"), ("FORMS_MAX_BODY", "lots"), ("FORMS_HOST", "10.0.0.1"),
-        ("FORMS_DATA", ""),
+        ("FORMS_DATA", ""), ("FORMS_POSTSHIBA_KEY", "k"), ("FORMS_NOTIFY_TO", "a@x.co"),
+        ("FORMS_NOTIFY_FROM", "forms@x.co"),
     ]
     for (name, value) in bad {
         let one: Vec<(str, str)> = [(name.clone(), value.clone())]
@@ -44,4 +46,18 @@ test "unsafe or malformed settings are refused" {
         }
         assert refused
     }
+}
+
+test "the email notice is read from FORMS_POSTSHIBA_KEY and FORMS_NOTIFY_ variables" {
+    let env: Vec<(str, str)> = [
+        ("FORMS_POSTSHIBA_KEY", " ps-key\n"), ("FORMS_NOTIFY_TO", "a@x.co, b@x.co"), ("FORMS_NOTIFY_FROM", "forms@x.co"),
+    ]
+    let (settings, _) = settings_from({ name => env_of(env, name) })?
+    assert settings.postshiba_key == "ps-key"
+    assert settings.notify_to == "a@x.co, b@x.co"
+    assert settings.notify_from == "forms@x.co"
+    assert notice_on(settings)
+    let blank: Vec<(str, str)> = [("FORMS_POSTSHIBA_KEY", ""), ("FORMS_NOTIFY_TO", " ")]
+    let (off, _) = settings_from({ name => env_of(blank, name) })?
+    assert !notice_on(off)
 }
