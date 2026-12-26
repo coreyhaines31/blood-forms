@@ -1,0 +1,26 @@
+namespace blood_forms
+
+test "content type parameters and case do not change how a body is read" {
+    let (kind, fields) = parse_fields("Application/JSON; charset=utf-8", std.bytes.of_str("{\"a\": [1, {\"b\": null}]}"))?
+    assert kind == .Json
+    assert fields == "{\"a\":[1,{\"b\":null}]}"
+    let (form, pairs) = parse_fields("application/x-www-form-urlencoded;charset=UTF-8", std.bytes.of_str("q=a%26b&q=c&empty"))?
+    assert form == .Form
+    assert pairs == "{\"q\":\"a&b\",\"q\":\"c\",\"empty\":\"\"}"
+}
+
+test "a body that is not UTF-8 is refused with 400" {
+    let refused = try parse_fields("application/x-www-form-urlencoded", [0x61, 0x3d, 0xff])
+    assert refused.err() == .Some(Refused { status: 400, message: "body is not UTF-8" })
+}
+
+test "listing skips blank lines" {
+    assert list_json("") == "[]"
+    assert list_json("{\"a\":1}\n\n{\"b\":2}\n") == "[{\"a\":1},{\"b\":2}]"
+}
+
+test "an empty token never matches" {
+    assert !token_matches("", "")
+    assert token_matches("abc", "abc")
+    assert !token_matches("abc", "ab")
+}

@@ -1,0 +1,113 @@
+/// A tiny form endpoint: `POST /submit` stores a form or JSON submission as one line of JSON,
+/// and `GET /submissions` lists them for the owner. Submitted content is only ever parsed as
+/// data and re-encoded as JSON text; it is never run, rendered as HTML, or used as a path.
+namespace blood_forms
+
+pub const ROUTE_SUBMIT: u32 = 0
+pub const ROUTE_LIST: u32 = 1
+pub const ROUTE_HEALTH: u32 = 2
+
+/// How the endpoint behaves. `main` fills it from `FORMS_*` environment variables.
+pub struct Settings {
+    /// The bearer token that unlocks `GET /submissions`. Empty turns listing off.
+    pub token: str = "",
+    /// Where a browser form post is sent after it is stored (`303 See Other`). Empty answers JSON.
+    pub redirect_url: str = "",
+    /// The JSON Lines file that holds submissions, one per line.
+    pub data_path: str = "submissions.jsonl",
+    /// The largest request body accepted, in bytes; a larger one gets `413`.
+    pub max_body: u64 = 65536,
+}
+
+/// What a submission's body was sent as.
+@derive(Eq, Show, Copy)
+pub enum Kind {
+    Form,
+    Json,
+}
+
+/// Why a submission was refused, with the status it answers.
+@derive(Eq, Show)
+pub struct Refused {
+    pub status: u16,
+    pub message: str,
+}
+
+/// The `fields` object of a submission as compact JSON text, built from `body` sent with
+/// `content_type`. Form fields become strings; a JSON body must be an object and is re-encoded
+/// from its parsed tree, so its text is never passed through as sent.
+pub fn parse_fields(content_type: str, body: [u8]) -> (Kind, str) fails { Refused } {
+    let kind: Kind = match media_type(content_type) {
+        "application/x-www-form-urlencoded" => .Form,
+        "application/json" => .Json,
+        _ => fail Refused { status: 415, message: "send application/x-www-form-urlencoded or application/json" },
+    }
+    let text: str = std.text.from_utf8_slice(body) ?? fail Refused { status: 400, message: "body is not UTF-8" }
+    match kind {
+        .Form => (kind, form_fields_json(text)?),
+        .Json => (kind, json_fields_json(text)?),
+    }
+}
+
+/// One stored line: `{"received_at":"...","kind":"form","fields":{...}}`, without the newline.
+pub fn record_line(at: std.time.Timestamp, kind: Kind, fields_json: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(fields_json.len() + 64)
+    out.push_str("{\"received_at\":")
+    std.json.push_str(mut out, std.time.format_rfc3339(at))
+    out.push_str(",\"kind\":")
+    std.json.push_str(mut out, if kind == .Form { "form" } else { "json" })
+    out.push_str(",\"fields\":")
+    out.push_str(fields_json)
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+/// The stored lines of `text` as one JSON array, skipping blank lines.
+pub fn list_json(text: str) -> str {
+    let out: str = "["
+    let first: bool = true
+    for line in text.lines() {
+        let row: str = line.trim()
+        if row.is_empty() { continue }
+        if !first { out.push(",") }
+        out.push(row)
+        first = false
+    }
+    out.push("]")
+    out
+}
+
+/// Whether `given` is the configured token, compared in constant time. An empty token never matches.
+pub fn token_matches(expected: str, given: str) -> bool {
+    !expected.is_empty() && std.crypto.ct_eq(std.bytes.of_str(expected), std.bytes.of_str(given))
+}
+
+/// The media type of a `Content-Type` value: lowercase, without parameters such as `charset`.
+priv fn media_type(content_type: str) -> str {
+    let end: u64 = content_type.find(";") ?? content_type.len()
+    std.text.ascii_lower_str(content_type[0..end].trim())
+}
+
+priv fn form_fields_json(text: str) -> str fails { Refused } {
+    let pairs: Vec<(str, str)> = http.Form.parse(text)
+    if pairs.is_empty() { fail Refused { status: 400, message: "submission has no fields" } }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 16)
+    out.push_str("{")
+    for i in 0..pairs.len() {
+        if i > 0 { out.push_str(",") }
+        let (key, value) = pairs[i].clone()
+        std.json.push_str(mut out, key)
+        out.push_str(":")
+        std.json.push_str(mut out, value)
+    }
+    out.push_str("}")
+    out.to_str() ?? fail Refused { status: 400, message: "submission is not UTF-8" }
+}
+
+priv fn json_fields_json(text: str) -> str fails { Refused } {
+    let doc: std.json.Doc = std.json.Doc.parse(text) ?? fail Refused { status: 400, message: "body is not valid JSON" }
+    let root: std.json.DocNode = doc.root()
+    if !root.is_object() { fail Refused { status: 400, message: "JSON body must be an object" } }
+    if root.len() == 0 { fail Refused { status: 400, message: "submission has no fields" } }
+    root.encode()
+}
