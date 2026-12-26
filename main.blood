@@ -1,0 +1,90 @@
+/// The `blood-forms` program: reads `FORMS_*` settings and serves the endpoint until Ctrl-C or
+/// SIGTERM.
+namespace blood_forms
+
+/// Why a setting from the environment was refused.
+@derive(Eq, Show)
+pub struct BadSetting {
+    pub name: str,
+    pub reason: str,
+}
+
+/// Where to listen: `FORMS_HOST` (`127.0.0.1` or `0.0.0.0`) and `FORMS_PORT`.
+@derive(Eq, Show, Copy)
+pub struct Listen {
+    pub all_interfaces: bool = false,
+    pub port: u16 = 8080,
+}
+
+/// The settings named by `var`, a lookup such as `std.sys.Env.var`.
+pub fn settings_from(var: |str| -> Option<str>) -> (Settings, Listen) fails { BadSetting } {
+    let settings: Settings = Settings {}
+    let listen: Listen = Listen {}
+    if var("FORMS_TOKEN") is .Some(v) { settings.token = v }
+    if var("FORMS_DATA") is .Some(v) {
+        if v.is_empty() { fail BadSetting { name: "FORMS_DATA", reason: "must not be empty" } }
+        settings.data_path = v
+    }
+    if var("FORMS_REDIRECT_URL") is .Some(v) {
+        let web: bool = v.starts_with("https://") || v.starts_with("http://") || v.starts_with("/")
+        if !v.is_empty() && (!web || v.contains("\r") || v.contains("\n")) {
+            fail BadSetting { name: "FORMS_REDIRECT_URL", reason: "must start with https://, http:// or /" }
+        }
+        settings.redirect_url = v
+    }
+    if var("FORMS_MAX_BODY") is .Some(v) {
+        let n: u64 = std.num.parse_u64(v) ?? 0
+        if n == 0 { fail BadSetting { name: "FORMS_MAX_BODY", reason: "must be a positive number of bytes" } }
+        settings.max_body = n
+    }
+    if var("FORMS_PORT") is .Some(v) {
+        let n: u64 = std.num.parse_u64(v) ?? 0
+        if n == 0 || n > 65535 { fail BadSetting { name: "FORMS_PORT", reason: "must be 1 to 65535" } }
+        listen.port = n.to_u16()
+    }
+    if var("FORMS_HOST") is .Some(v) {
+        listen.all_interfaces = match v {
+            "127.0.0.1" | "localhost" => false,
+            "0.0.0.0" => true,
+            _ => fail BadSetting { name: "FORMS_HOST", reason: "must be 127.0.0.1 or 0.0.0.0" },
+        }
+    }
+    (settings, listen)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let (settings, listen) = try {
+            settings_from({ name => std.sys.Env.var(name) })?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("blood-forms: ${e.name} ${e.reason}")
+                return 2
+            },
+        }
+        let addr: u32 = if listen.all_interfaces { http.ANY_ADDR } else { http.LOOPBACK }
+        let host: str = if listen.all_interfaces { "0.0.0.0" } else { "127.0.0.1" }
+        let options: http.ServeOptions = http.ServeOptions { addr, config: http.Config { max_body: settings.max_body } }
+        let listing: str = if settings.token.is_empty() { "off" } else { "on" }
+        std.sys.Stdio.eprintln("blood-forms: listening on http://$host:${listen.port} (data: ${settings.data_path}, listing: $listing)")
+        try {
+            provide { Forms(settings) } {
+                let listener: std.os.Fd = http.listen_on(addr, listen.port)?
+                defer { std.sys.Net.close(move listener) ?? () }
+                let signals: std.sys.SignalWatcher = std.sys.Signals.open([.Int, .Term])?
+                defer signals.close() ?? ()
+                http.serve_on_signals(listener, signals, options, { _ => .Continue })?
+            }
+            0
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("blood-forms: could not serve on ${host}:${listen.port}")
+                1
+            },
+            e => {
+                std.sys.Stdio.eprintln("blood-forms: $e")
+                1
+            },
+        }
+    }
+}
