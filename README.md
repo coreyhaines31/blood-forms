@@ -1,6 +1,6 @@
 # blood-forms
 
-A single-binary form endpoint, like a tiny Endpoint Forms. Point an HTML form or a `fetch` call at it, and it stores each submission on your own disk with a timestamp. You read them back as JSON with a token only you know.
+A single-binary form endpoint, like a tiny [Endpoint Forms](https://endpointforms.com). Point an HTML form or a `fetch` call at it, and it stores each submission on your own disk with a timestamp. You read them back as JSON with a token only you know.
 
 It's written in [Blood](https://github.com/anomalyco/blood), Anomaly's systems language, and builds to one native binary of about 2.6 MB.
 
@@ -157,3 +157,7 @@ The key travels to PostShiba over Blood's own TLS 1.3, which is pre-alpha and un
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## See also
+
+This is a tiny self-hosted form endpoint, like [Endpoint Forms](https://endpointforms.com). It is not the hosted Endpoint Forms service.
