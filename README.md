@@ -1,2 +1,107 @@
 # blood-forms
-Open-source marketing primitive written in Blood
+
+A single-binary form endpoint, like a tiny Endpoint Forms. Point an HTML form or a `fetch` call at it, and it stores each submission on your own disk with a timestamp. You read them back as JSON with a token only you know.
+
+It's written in [Blood](https://github.com/anomalyco/blood), Anomaly's systems language, and builds to one native binary of about 1 MB.
+
+> [!WARNING]
+> **Blood is early pre-alpha.** It will change a lot, with no backward compatibility before 1.0. This project was built and tested with **Blood 0.0.23** (pinned in `package.blood`). Treat blood-forms as an experiment, not production infrastructure.
+
+## What it does
+
+- `POST /submit` accepts `application/x-www-form-urlencoded` (a plain HTML form) or `application/json` (a JSON object).
+- Each submission is appended as one line of JSON to a local file, with the time it arrived.
+- It answers `201` with `{"ok":true,"received_at":"..."}`. If you set a thank-you URL, browser form posts get a `303` redirect to it instead. JSON posts always get JSON.
+- `GET /submissions` returns every stored submission as a JSON array, but only with `Authorization: Bearer <FORMS_TOKEN>`.
+- `GET /` answers `blood-forms ok` for health checks.
+
+What it does not do: no accounts, no hosted service, no email, no analytics, no tracking pixels, and nothing that calls out to the internet. It never contacts another server.
+
+## Safety
+
+- Bodies larger than `FORMS_MAX_BODY` (64 KiB by default) are refused with `413` before they reach the app.
+- Submitted content is only ever parsed as data and written back out as escaped JSON strings. It is never run, never rendered as HTML, and never used as a file path. JSON bodies are re-encoded from their parsed form, so the raw text you were sent is not passed through.
+- Every response carries `X-Content-Type-Options: nosniff`, and listings are served as `application/json`.
+- The listing token is compared in constant time. With no token set, listing is off (`403`).
+- The redirect target comes only from your configuration, never from the submission, so the endpoint can't be used as an open redirect.
+- By default it listens on `127.0.0.1` only.
+
+Bad requests get a JSON error: `400` for malformed JSON, a non-object JSON body, an empty submission or a body that isn't UTF-8; `415` for other content types; `405` for the wrong method; `401` for a missing or wrong token.
+
+## Build
+
+You need Linux x86-64 (Haswell/Zen or newer), Linux arm64, or macOS 15+ on Apple Silicon, plus Clang 16 or newer.
+
+```sh
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
+export PATH="$HOME/.blood/bin:$PATH"
+
+git clone https://github.com/coreyhaines31/blood-forms && cd blood-forms
+blood test                      # run the tests
+blood build -o ./blood-forms    # build the binary
+```
+
+`blood` reads the `toolchain: "0.0.23"` pin and asks before downloading that version if you have a different one.
+
+## Run
+
+```sh
+FORMS_TOKEN="$(openssl rand -hex 24)" \
+FORMS_REDIRECT_URL="https://example.com/thanks" \
+./blood-forms
+```
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FORMS_TOKEN` | unset (listing off) | Bearer token for `GET /submissions` |
+| `FORMS_DATA` | `submissions.jsonl` | File that stores submissions, one JSON object per line |
+| `FORMS_REDIRECT_URL` | unset (answer JSON) | Where form posts go after they're stored; must start with `https://`, `http://` or `/` |
+| `FORMS_MAX_BODY` | `65536` | Largest accepted body, in bytes |
+| `FORMS_PORT` | `8080` | Port to listen on |
+| `FORMS_HOST` | `127.0.0.1` | `127.0.0.1`, or `0.0.0.0` to listen on every interface (for a container or behind a proxy) |
+
+It stops cleanly on Ctrl-C or `SIGTERM`. It speaks plain HTTP, so put it behind a proxy that terminates TLS if it's reachable from the internet.
+
+### Send it a form
+
+```html
+<form action="http://127.0.0.1:8080/submit" method="post">
+  <input name="email" type="email" required>
+  <textarea name="message"></textarea>
+  <button>Send</button>
+</form>
+```
+
+Or from a script:
+
+```sh
+curl -X POST http://127.0.0.1:8080/submit -d 'email=ada@example.com' -d 'message=hello'
+curl -X POST http://127.0.0.1:8080/submit -H 'Content-Type: application/json' \
+  -d '{"email":"bob@example.com","plan":"pro"}'
+```
+
+### Read your submissions
+
+```sh
+curl -H "Authorization: Bearer $FORMS_TOKEN" http://127.0.0.1:8080/submissions
+```
+
+```json
+[
+  {"received_at":"2026-12-26T18:31:55.275465427Z","kind":"form","fields":{"email":"ada@example.com","message":"hello"}},
+  {"received_at":"2026-12-26T18:31:55.282397871Z","kind":"json","fields":{"email":"bob@example.com","plan":"pro"}}
+]
+```
+
+Form fields are always strings. A repeated form field appears as a repeated key, in the order it was sent. JSON values keep their types.
+
+## Code
+
+- `forms.blood` turns a request body into the stored JSON line.
+- `app.blood` holds the routes, as an `http.App` layer over a file system and a clock.
+- `main.blood` reads the settings and runs the server.
+- The `*_tests.blood` files run every route in memory, with an in-memory file system and a fixed clock, so `blood test` needs no network or disk.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
