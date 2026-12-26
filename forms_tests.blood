@@ -44,6 +44,31 @@ test "listing skips blank lines" {
     assert list_json("{\"a\":1}\n\n{\"b\":2}\n") == "[{\"a\":1},{\"b\":2}]"
 }
 
+test "CSV has a column per field name in first-seen order and quotes every cell" {
+    assert list_csv("") == "\"received_at\",\"kind\"\r\n"
+    let stored = """
+        {"received_at":"T1","kind":"form","fields":{"email":"a@b.co","msg":"say \\"hi\\",\\nthen go","tag":"x","tag":"y"}}
+
+        not a stored line
+        {"received_at":"T2","kind":"json","fields":{"plan":"pro","email":"c@d.co","n":-5,"meta":{"k":[1,null]}}}
+        {"received_at":"T3","kind":"form","fields":{"name":"é","msg":""}}
+        """
+    let want: str = "\"received_at\",\"kind\",\"email\",\"msg\",\"tag\",\"plan\",\"n\",\"meta\",\"name\"\r\n"
+    want.push("\"T1\",\"form\",\"a@b.co\",\"say \"\"hi\"\",\nthen go\",\"x\ny\",\"\",\"\",\"\",\"\"\r\n")
+    want.push("\"T2\",\"json\",\"c@d.co\",\"\",\"\",\"pro\",\"-5\",\"{\"\"k\"\":[1,null]}\",\"\"\r\n")
+    want.push("\"T3\",\"form\",\"\",\"\",\"\",\"\",\"\",\"\",\"é\"\r\n")
+    assert list_csv(stored) == want
+}
+
+test "CSV keeps submitted text from running as a spreadsheet formula" {
+    let stored = """
+        {"received_at":"T1","kind":"form","fields":{"=k":"=HYPERLINK(\\"x\\")","a":"+1","b":"-x","c":"@SUM(1)","d":"\\tq","e":"\\rq","f":"a=b"}}
+        """
+    let want: str = "\"received_at\",\"kind\",\"'=k\",\"a\",\"b\",\"c\",\"d\",\"e\",\"f\"\r\n"
+    want.push("\"T1\",\"form\",\"'=HYPERLINK(\"\"x\"\")\",\"'+1\",\"'-x\",\"'@SUM(1)\",\"'\tq\",\"'\rq\",\"a=b\"\r\n")
+    assert list_csv(stored) == want
+}
+
 test "an empty token never matches" {
     assert !token_matches("", "")
     assert token_matches("abc", "abc")

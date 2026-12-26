@@ -13,6 +13,7 @@ It's written in [Blood](https://github.com/anomalyco/blood), Anomaly's systems l
 - Each submission is appended as one line of JSON to a local file, with the time it arrived. A submission that fills the hidden `_honeypot` field gets the normal answer but is not stored (see [Spam trap](#spam-trap)).
 - It answers `201` with `{"ok":true,"received_at":"..."}`. If you set a thank-you URL, browser form posts get a `303` redirect to it instead. JSON posts always get JSON.
 - `GET /submissions` returns every stored submission as a JSON array, but only with `Authorization: Bearer <FORMS_TOKEN>`.
+- `GET /submissions.json` and `GET /submissions.csv` download them as a JSON or CSV file, with the same token.
 - `GET /` answers `blood-forms ok` for health checks.
 
 What it does not do: no accounts, no hosted service, no email, no analytics, no tracking pixels, and nothing that calls out to the internet. It never contacts another server.
@@ -21,7 +22,7 @@ What it does not do: no accounts, no hosted service, no email, no analytics, no 
 
 - Bodies larger than `FORMS_MAX_BODY` (64 KiB by default) are refused with `413` before they reach the app.
 - Submitted content is only ever parsed as data and written back out as escaped JSON strings. It is never run, never rendered as HTML, and never used as a file path. JSON bodies are re-encoded from their parsed form, so the raw text you were sent is not passed through.
-- Every response carries `X-Content-Type-Options: nosniff`, and listings are served as `application/json`.
+- Every response carries `X-Content-Type-Options: nosniff`. Listings are served as `application/json`, and CSV exports as `text/csv` with spreadsheet formulas neutralized.
 - The listing token is compared in constant time. With no token set, listing is off (`403`).
 - The redirect target comes only from your configuration, never from the submission, so the endpoint can't be used as an open redirect.
 - By default it listens on `127.0.0.1` only.
@@ -53,7 +54,7 @@ FORMS_REDIRECT_URL="https://example.com/thanks" \
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `FORMS_TOKEN` | unset (listing off) | Bearer token for `GET /submissions` |
+| `FORMS_TOKEN` | unset (listing off) | Bearer token for `GET /submissions` and the exports |
 | `FORMS_DATA` | `submissions.jsonl` | File that stores submissions, one JSON object per line |
 | `FORMS_REDIRECT_URL` | unset (answer JSON) | Where form posts go after they're stored; must start with `https://`, `http://` or `/` |
 | `FORMS_MAX_BODY` | `65536` | Largest accepted body, in bytes |
@@ -94,6 +95,25 @@ curl -H "Authorization: Bearer $FORMS_TOKEN" http://127.0.0.1:8080/submissions
 ```
 
 Form fields are always strings. A repeated form field appears as a repeated key, in the order it was sent. JSON values keep their types.
+
+### Export them
+
+Two more routes download the same submissions as a file, with the same token:
+
+```sh
+curl -OJ -H "Authorization: Bearer $FORMS_TOKEN" http://127.0.0.1:8080/submissions.json
+curl -OJ -H "Authorization: Bearer $FORMS_TOKEN" http://127.0.0.1:8080/submissions.csv
+```
+
+`submissions.json` is the JSON array above. `submissions.csv` has the columns `received_at`, `kind`, then one per field name in the order it first appears:
+
+```csv
+"received_at","kind","email","message","plan"
+"2026-12-26T18:31:55.275465427Z","form","ada@example.com","hello",""
+"2026-12-26T18:31:55.282397871Z","json","bob@example.com","","pro"
+```
+
+Every cell is quoted, and lines end in CRLF. A repeated form field's values share one cell, one per line. Non-string JSON values are written as JSON text. A field name or string value that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'`, so a spreadsheet shows it as text instead of running it as a formula.
 
 ### Spam trap
 

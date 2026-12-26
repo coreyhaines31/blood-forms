@@ -6,6 +6,8 @@ namespace blood_forms
 pub const ROUTE_SUBMIT: u32 = 0
 pub const ROUTE_LIST: u32 = 1
 pub const ROUTE_HEALTH: u32 = 2
+pub const ROUTE_EXPORT_JSON: u32 = 3
+pub const ROUTE_EXPORT_CSV: u32 = 4
 
 /// How the endpoint behaves. `main` fills it from `FORMS_*` environment variables.
 pub struct Settings {
@@ -91,6 +93,61 @@ pub fn list_json(text: str) -> str {
     out
 }
 
+/// The stored lines of `text` as CSV (RFC 4180, CRLF line ends, every cell quoted). The columns are
+/// `received_at`, `kind`, then each field name in the order it first appears. A string value is
+/// written as is and any other value as its JSON text; a repeated form field's values share one
+/// cell, one per line. A field name or string value that starts with `=`, `+`, `-`, `@`, tab or
+/// carriage return gets a leading `'`, so a spreadsheet shows it instead of running it as a formula. Blank lines
+/// and lines that are not a stored submission are skipped.
+pub fn list_csv(text: str) -> str {
+    let columns: Vec<str> = []
+    let rows: Vec<Vec<str>> = []
+    for line in text.lines() {
+        let doc: std.json.Doc = std.json.Doc.parse(line.trim()) ?? continue
+        let root: std.json.DocNode = doc.root()
+        let .Some(at) = root.get("received_at") else { continue }
+        let .Some(kind) = root.get("kind") else { continue }
+        let .Some(fields) = root.get("fields") else { continue }
+        if !fields.is_object() { continue }
+        let row: Vec<str> = [at.as_str() ?? "", kind.as_str() ?? ""]
+        let it: std.json.DocFields = fields.fields()
+        while it.next(fields) is .Some(field) {
+            let key: str = csv_text(field.key_str())
+            let col: u64 = loop (i: u64 = 0) {
+                if i == columns.len() {
+                    columns.push(key.clone())
+                    break i
+                }
+                if columns[i] == key { break i }
+                continue(i + 1)
+            }
+            if row.len() < col + 3 {
+                row.reserve(col + 3 - row.len())
+                while row.len() < col + 3 { row.push("") }
+            }
+            let value: str = if field.value.as_str() is .Some(s) { csv_text(s) } else { field.value.encode() }
+            if !row[col + 2].is_empty() { row[col + 2].push("\n") }
+            row[col + 2].push(value)
+        }
+        rows.push(row)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("\"received_at\",\"kind\"")
+    for name in columns {
+        out.push_str(",")
+        push_csv_cell(mut out, name)
+    }
+    out.push_str("\r\n")
+    for row in rows {
+        for i in 0..columns.len() + 2 {
+            if i > 0 { out.push_str(",") }
+            push_csv_cell(mut out, row.get_cloned(i) ?? "")
+        }
+        out.push_str("\r\n")
+    }
+    out.to_str() ?? ""
+}
+
 /// Whether `given` is the configured token, compared in constant time. An empty token never matches.
 pub fn token_matches(expected: str, given: str) -> bool {
     !expected.is_empty() && std.crypto.ct_eq(std.bytes.of_str(expected), std.bytes.of_str(given))
@@ -100,6 +157,22 @@ pub fn token_matches(expected: str, given: str) -> bool {
 priv fn media_type(content_type: str) -> str {
     let end: u64 = content_type.find(";") ?? content_type.len()
     std.text.ascii_lower_str(content_type[0..end].trim())
+}
+
+priv fn push_csv_cell(mut out: std.bytes.Bytes, cell: str) {
+    out.push_str("\"")
+    out.push_str(cell.replace("\"", "\"\""))
+    out.push_str("\"")
+}
+
+/// Submitted `text` with a leading `'` when a spreadsheet would read it as a formula.
+priv fn csv_text(text: str) -> str {
+    let first: u8 = if text.is_empty() { 0 } else { text.byte(0) }
+    if first == '=' || first == '+' || first == '-' || first == '@' || first == '\t' || first == '\r' {
+        "'$text"
+    } else {
+        text.clone()
+    }
 }
 
 priv fn form_submission(text: str) -> Submission fails { Refused } {
